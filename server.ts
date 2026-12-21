@@ -4,13 +4,21 @@ import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { z } from 'zod';
+import crypto from 'crypto';
 import {
+  countPendingAccessRequests,
+  createAccessRequest,
   createIngestToken,
+  createOrUpdateApprovedCredentialUser,
   createSigmaRuleRecord,
   deleteSigmaRuleRecord,
   deleteThreatIntelIoc,
+  getAccessRequestById,
   getDashboardSummaryData,
+  getUserByUid,
+  getUserForCredentialLogin,
   insertAuditLog,
+  listAccessRequests,
   listAuditLogs,
   listCollectors,
   listIngestTokens,
@@ -20,12 +28,28 @@ import {
   queryAlerts,
   queryLogs,
   revokeIngestToken,
+  touchUserLastSeen,
+  updateAccessRequestDecision,
   updateAlertRecord,
   updateSigmaRuleRecord,
+  updateUserAccountStatus,
+  updateUserPassword,
   updateUserRole,
   upsertThreatIntelIoc,
   verifyIngestToken,
 } from './src/db/repository.ts';
+import {
+  generateLoginId,
+  generateTempPassword,
+  hashPassword,
+  signSessionJwt,
+  verifyPassword,
+} from './server/services/credentials.ts';
+import {
+  getMailerStatus,
+  sendApprovalCredentialsEmail,
+  sendRejectionEmail,
+} from './server/services/mailer.ts';
 import { requireAuth, requireRole, type AuthRequest } from './src/middleware/auth.ts';
 import {
   normalizeRawEvent,
@@ -71,6 +95,204 @@ app.get('/api/health', (_req, res) => {
 app.get('/metrics', (_req, res) => {
   res.setHeader('Content-Type', 'text/plain; version=0.0.4; charset=utf-8');
   res.send(renderPrometheusMetrics());
+});
+
+// Lightweight in-memory rate limiter for auth & registration routes
+const authAttempts = new Map<string, { count: number; resetAt: number }>();
+function checkRateLimit(bucketKey: string, maxRequests: number, windowMs: number): boolean {
+  const now = Date.now();
+  const entry = authAttempts.get(bucketKey);
+  if (!entry || entry.resetAt <= now) {
+    authAttempts.set(bucketKey, { count: 1, resetAt: now + windowMs });
+    return true;
+  }
+  if (entry.count >= maxRequests) return false;
+  entry.count += 1;
+  return true;
+}
+
+const requestAccessSchema = z.object({
+  fullName: z.string().trim().min(2).max(120),
+  email: z.string().trim().email().max(180),
+  organization: z.string().trim().max(120).optional().default(''),
+  requestedRole: z.enum(['analyst', 'viewer']).optional().default('analyst'),
+  reason: z.string().trim().min(5).max(800),
+});
+
+app.post('/api/auth/request-access', async (req, res) => {
+  const ip = req.ip || req.socket.remoteAddress || 'unknown';
+  if (!checkRateLimit(`req:${ip}`, 12, 10 * 60_000)) {
+    res.status(429).json({ error: 'Too many access requests. Please try again in a few minutes.' });
+    return;
+  }
+  const parsed = requestAccessSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Please complete your name, valid email, and reason for access.' });
+    return;
+  }
+  try {
+    const { duplicate, request } = await createAccessRequest({
+      requestUid: `req-sp94-${crypto.randomUUID().slice(0, 8)}`,
+      fullName: parsed.data.fullName,
+      email: parsed.data.email,
+      organization: parsed.data.organization,
+      requestedRole: parsed.data.requestedRole,
+      reason: parsed.data.reason,
+    });
+    if (duplicate) {
+      res.status(409).json({
+        error: 'A pending access request already exists for this email. Wait for administrator approval.',
+      });
+      return;
+    }
+
+    await insertAuditLog({
+      actorUid: 'public-registration',
+      actorEmail: request.email,
+      actorRole: 'applicant',
+      action: 'ACCESS_REQUEST_SUBMITTED',
+      resource: request.requestUid,
+      details: `${request.fullName} requested ${request.requestedRole} access.`,
+    });
+
+    broadcastSiemEvent({
+      type: 'access_request:created',
+      request: {
+        ...request,
+        requestedRole: request.requestedRole as 'analyst' | 'viewer',
+        status: request.status as 'pending' | 'approved' | 'rejected',
+        approvedRole: request.approvedRole as 'admin' | 'analyst' | 'viewer' | null,
+        emailDeliveryStatus: request.emailDeliveryStatus as 'pending' | 'sent' | 'manual_required' | 'failed',
+        reviewedAt: request.reviewedAt ? request.reviewedAt.toISOString() : null,
+        createdAt: request.createdAt.toISOString(),
+      },
+    });
+
+    res.status(201).json({
+      submitted: true,
+      requestUid: request.requestUid,
+      message: 'Your registration request has been submitted for administrator approval. Once approved, your Login ID and temporary password will be sent to your email.',
+    });
+  } catch (error) {
+    res.status(500).json({
+      error: error instanceof Error ? error.message : 'Unable to submit registration request.',
+    });
+  }
+});
+
+const loginSchema = z.object({
+  loginId: z.string().trim().min(3).max(180),
+  password: z.string().min(1).max(200),
+});
+
+app.post('/api/auth/login', async (req, res) => {
+  const ip = req.ip || req.socket.remoteAddress || 'unknown';
+  if (!checkRateLimit(`login:${ip}`, 20, 5 * 60_000)) {
+    res.status(429).json({ error: 'Too many sign-in attempts. Please wait a few minutes.' });
+    return;
+  }
+  const parsed = loginSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Enter your Login ID (or email) and password.' });
+    return;
+  }
+  try {
+    const account = await getUserForCredentialLogin(parsed.data.loginId);
+    if (!account || !account.passwordHash || !account.passwordSalt) {
+      res.status(401).json({ error: 'Invalid Login ID or password.' });
+      return;
+    }
+    if (account.accountStatus === 'disabled') {
+      res.status(403).json({ error: 'This account has been disabled by an administrator.' });
+      return;
+    }
+    const valid = verifyPassword(parsed.data.password, account.passwordHash, account.passwordSalt);
+    if (!valid) {
+      res.status(401).json({ error: 'Invalid Login ID or password.' });
+      return;
+    }
+
+    await touchUserLastSeen(account.uid);
+    const role = (account.role as 'admin' | 'analyst' | 'viewer') || 'analyst';
+    const token = signSessionJwt({
+      uid: account.uid,
+      email: account.email,
+      displayName: account.displayName,
+      role,
+      loginId: account.loginId ?? null,
+    });
+
+    await insertAuditLog({
+      actorUid: account.uid,
+      actorEmail: account.email,
+      actorRole: role,
+      action: 'CREDENTIAL_SIGN_IN',
+      resource: account.loginId ?? account.email,
+      details: 'Signed in using Login ID and password.',
+    });
+
+    res.json({
+      token,
+      user: {
+        uid: account.uid,
+        email: account.email,
+        displayName: account.displayName,
+        role,
+        loginId: account.loginId ?? null,
+        mustChangePassword: Boolean(account.mustChangePassword),
+        authProvider: 'credentials',
+        dbId: account.id,
+      },
+    });
+  } catch (error) {
+    res.status(500).json({
+      error: error instanceof Error ? error.message : 'Unable to complete sign-in.',
+    });
+  }
+});
+
+const changePasswordSchema = z.object({
+  currentPassword: z.string().min(1).max(200),
+  newPassword: z.string().min(10).max(200),
+});
+
+app.post('/api/auth/change-password', requireAuth, async (req: AuthRequest, res) => {
+  if (req.appUser?.authProvider !== 'credentials') {
+    res.status(400).json({ error: 'Password changes apply only to Login ID accounts.' });
+    return;
+  }
+  const parsed = changePasswordSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: 'New password must be at least 10 characters long.' });
+    return;
+  }
+  try {
+    const account = await getUserForCredentialLogin(req.appUser.loginId ?? req.appUser.email);
+    if (!account || !account.passwordHash || !account.passwordSalt) {
+      res.status(404).json({ error: 'Credential profile not found.' });
+      return;
+    }
+    const ok = verifyPassword(parsed.data.currentPassword, account.passwordHash, account.passwordSalt);
+    if (!ok) {
+      res.status(401).json({ error: 'Current password is incorrect.' });
+      return;
+    }
+    const { hash, salt } = hashPassword(parsed.data.newPassword);
+    await updateUserPassword(account.uid, hash, salt, false);
+    await insertAuditLog({
+      actorUid: req.appUser.uid,
+      actorEmail: req.appUser.email,
+      actorRole: req.appUser.role,
+      action: 'CHANGE_PASSWORD',
+      resource: req.appUser.loginId ?? req.appUser.email,
+      details: 'User updated account password.',
+    });
+    res.json({ updated: true, mustChangePassword: false });
+  } catch (error) {
+    res.status(500).json({
+      error: error instanceof Error ? error.message : 'Unable to update password.',
+    });
+  }
 });
 
 // Current authenticated profile + RBAC role
@@ -132,6 +354,9 @@ async function requireIngestAuth(req: AuthRequest, res: express.Response, next: 
       email: 'collector@spytech94.local',
       displayName: 'Collector Agent',
       role: 'analyst',
+      loginId: null,
+      mustChangePassword: false,
+      authProvider: 'credentials',
       dbId: 0,
     };
     next();
@@ -642,14 +867,205 @@ app.get('/api/metrics/summary', requireAuth, async (_req: AuthRequest, res) => {
   }
 });
 
-// RBAC Team & Audit Logs
+// RBAC Team, Access Requests & Audit Logs
 app.get('/api/users', requireAuth, requireRole(['admin']), async (_req: AuthRequest, res) => {
   try {
-    const [team, audits] = await Promise.all([listUsers(), listAuditLogs(100)]);
-    res.json({ users: team, auditLogs: audits });
+    const [team, audits, requests] = await Promise.all([
+      listUsers(),
+      listAuditLogs(100),
+      listAccessRequests(),
+    ]);
+    res.json({
+      users: team,
+      auditLogs: audits,
+      accessRequests: requests,
+      mailerStatus: getMailerStatus(),
+    });
   } catch (error) {
     res.status(500).json({
       error: error instanceof Error ? error.message : 'Unable to load team accounts.',
+    });
+  }
+});
+
+app.get('/api/access-requests', requireAuth, requireRole(['admin']), async (_req: AuthRequest, res) => {
+  try {
+    const [requests, pendingCount] = await Promise.all([
+      listAccessRequests(),
+      countPendingAccessRequests(),
+    ]);
+    res.json({ accessRequests: requests, pendingCount, mailerStatus: getMailerStatus() });
+  } catch (error) {
+    res.status(500).json({
+      error: error instanceof Error ? error.message : 'Unable to load access requests.',
+    });
+  }
+});
+
+const approveRequestSchema = z.object({
+  role: z.enum(['admin', 'analyst', 'viewer']).optional(),
+  reviewNote: z.string().trim().max(500).optional().default(''),
+});
+
+app.post('/api/access-requests/:id/approve', requireAuth, requireRole(['admin']), async (req: AuthRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'Invalid access request ID.' });
+    return;
+  }
+  const parsed = approveRequestSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: 'Invalid approval payload.' });
+    return;
+  }
+  try {
+    const existing = await getAccessRequestById(id);
+    if (!existing) {
+      res.status(404).json({ error: 'Access request not found.' });
+      return;
+    }
+    if (existing.status !== 'pending') {
+      res.status(409).json({ error: `This request has already been ${existing.status}.` });
+      return;
+    }
+
+    const assignedRole = parsed.data.role ?? (existing.requestedRole as 'analyst' | 'viewer');
+    const loginId = generateLoginId();
+    const tempPassword = generateTempPassword();
+    const { hash, salt } = hashPassword(tempPassword);
+
+    await createOrUpdateApprovedCredentialUser({
+      email: existing.email,
+      displayName: existing.fullName,
+      role: assignedRole,
+      loginId,
+      passwordHash: hash,
+      passwordSalt: salt,
+    });
+
+    const appUrl =
+      process.env['APP_URL']?.trim() || `${req.protocol}://${req.get('host') ?? 'localhost:3000'}`;
+
+    const mailResult = await sendApprovalCredentialsEmail({
+      to: existing.email,
+      fullName: existing.fullName,
+      loginId,
+      tempPassword,
+      role: assignedRole,
+      appUrl,
+      reviewNote: parsed.data.reviewNote,
+    });
+
+    const updated = await updateAccessRequestDecision(id, {
+      status: 'approved',
+      approvedRole: assignedRole,
+      issuedLoginId: loginId,
+      emailDeliveryStatus: mailResult.status,
+      reviewedByEmail: req.appUser!.email,
+      reviewNote: parsed.data.reviewNote,
+    });
+
+    await insertAuditLog({
+      actorUid: req.appUser!.uid,
+      actorEmail: req.appUser!.email,
+      actorRole: req.appUser!.role,
+      action: 'APPROVE_ACCESS_REQUEST',
+      resource: `${existing.email} (${loginId})`,
+      details: `Approved as ${assignedRole}. Email delivery: ${mailResult.status}.`,
+    });
+
+    if (updated) {
+      broadcastSiemEvent({
+        type: 'access_request:updated',
+        request: {
+          ...updated,
+          requestedRole: updated.requestedRole as 'analyst' | 'viewer',
+          status: updated.status as 'pending' | 'approved' | 'rejected',
+          approvedRole: updated.approvedRole as 'admin' | 'analyst' | 'viewer' | null,
+          emailDeliveryStatus: updated.emailDeliveryStatus as 'pending' | 'sent' | 'manual_required' | 'failed',
+          reviewedAt: updated.reviewedAt ? updated.reviewedAt.toISOString() : null,
+          createdAt: updated.createdAt.toISOString(),
+        },
+      });
+    }
+
+    res.json({
+      request: updated,
+      issuedCredentials: {
+        email: existing.email,
+        fullName: existing.fullName,
+        role: assignedRole,
+        loginId,
+        tempPassword,
+        signInUrl: appUrl,
+      },
+      emailDelivery: mailResult,
+    });
+  } catch (error) {
+    res.status(500).json({
+      error: error instanceof Error ? error.message : 'Unable to approve access request.',
+    });
+  }
+});
+
+app.post('/api/access-requests/:id/reject', requireAuth, requireRole(['admin']), async (req: AuthRequest, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'Invalid access request ID.' });
+    return;
+  }
+  const reviewNote = typeof req.body?.reviewNote === 'string' ? req.body.reviewNote.trim().slice(0, 500) : '';
+  try {
+    const existing = await getAccessRequestById(id);
+    if (!existing) {
+      res.status(404).json({ error: 'Access request not found.' });
+      return;
+    }
+    if (existing.status !== 'pending') {
+      res.status(409).json({ error: `This request has already been ${existing.status}.` });
+      return;
+    }
+    const mailResult = await sendRejectionEmail({
+      to: existing.email,
+      fullName: existing.fullName,
+      reviewNote,
+    });
+    const updated = await updateAccessRequestDecision(id, {
+      status: 'rejected',
+      approvedRole: null,
+      issuedLoginId: null,
+      emailDeliveryStatus: mailResult.status,
+      reviewedByEmail: req.appUser!.email,
+      reviewNote,
+    });
+    await insertAuditLog({
+      actorUid: req.appUser!.uid,
+      actorEmail: req.appUser!.email,
+      actorRole: req.appUser!.role,
+      action: 'REJECT_ACCESS_REQUEST',
+      resource: existing.email,
+      details: `Rejected access request. ${reviewNote}`,
+    });
+
+    if (updated) {
+      broadcastSiemEvent({
+        type: 'access_request:updated',
+        request: {
+          ...updated,
+          requestedRole: updated.requestedRole as 'analyst' | 'viewer',
+          status: updated.status as 'pending' | 'approved' | 'rejected',
+          approvedRole: updated.approvedRole as 'admin' | 'analyst' | 'viewer' | null,
+          emailDeliveryStatus: updated.emailDeliveryStatus as 'pending' | 'sent' | 'manual_required' | 'failed',
+          reviewedAt: updated.reviewedAt ? updated.reviewedAt.toISOString() : null,
+          createdAt: updated.createdAt.toISOString(),
+        },
+      });
+    }
+
+    res.json({ request: updated, emailDelivery: mailResult });
+  } catch (error) {
+    res.status(500).json({
+      error: error instanceof Error ? error.message : 'Unable to reject access request.',
     });
   }
 });
@@ -679,6 +1095,98 @@ app.patch('/api/users/:uid/role', requireAuth, requireRole(['admin']), async (re
   } catch (error) {
     res.status(500).json({
       error: error instanceof Error ? error.message : 'Unable to update user role.',
+    });
+  }
+});
+
+app.patch('/api/users/:uid/status', requireAuth, requireRole(['admin']), async (req: AuthRequest, res) => {
+  try {
+    const targetUid = String(req.params.uid ?? '').trim();
+    const status = String(req.body?.accountStatus ?? '') as 'active' | 'disabled';
+    if (!targetUid || !['active', 'disabled'].includes(status)) {
+      res.status(400).json({ error: 'Valid user UID and accountStatus (active, disabled) required.' });
+      return;
+    }
+    if (targetUid === req.appUser!.uid && status === 'disabled') {
+      res.status(400).json({ error: 'You cannot disable your own account.' });
+      return;
+    }
+    const updated = await updateUserAccountStatus(targetUid, status);
+    if (!updated) {
+      res.status(404).json({ error: 'User account not found.' });
+      return;
+    }
+    await insertAuditLog({
+      actorUid: req.appUser!.uid,
+      actorEmail: req.appUser!.email,
+      actorRole: req.appUser!.role,
+      action: 'UPDATE_USER_STATUS',
+      resource: updated.email,
+      details: `Set account status to ${status}.`,
+    });
+    res.json({ user: updated });
+  } catch (error) {
+    res.status(500).json({
+      error: error instanceof Error ? error.message : 'Unable to update account status.',
+    });
+  }
+});
+
+app.post('/api/users/:uid/reset-password', requireAuth, requireRole(['admin']), async (req: AuthRequest, res) => {
+  try {
+    const targetUid = String(req.params.uid ?? '').trim();
+    const target = await getUserByUid(targetUid);
+    if (!target) {
+      res.status(404).json({ error: 'User account not found.' });
+      return;
+    }
+    const loginId = target.loginId || generateLoginId();
+    const tempPassword = generateTempPassword();
+    const { hash, salt } = hashPassword(tempPassword);
+    await createOrUpdateApprovedCredentialUser({
+      email: target.email,
+      displayName: target.displayName,
+      role: (target.role as 'admin' | 'analyst' | 'viewer') || 'analyst',
+      loginId,
+      passwordHash: hash,
+      passwordSalt: salt,
+    });
+
+    const appUrl =
+      process.env['APP_URL']?.trim() || `${req.protocol}://${req.get('host') ?? 'localhost:3000'}`;
+    const mailResult = await sendApprovalCredentialsEmail({
+      to: target.email,
+      fullName: target.displayName,
+      loginId,
+      tempPassword,
+      role: target.role,
+      appUrl,
+      reviewNote: 'Password reset issued by administrator.',
+    });
+
+    await insertAuditLog({
+      actorUid: req.appUser!.uid,
+      actorEmail: req.appUser!.email,
+      actorRole: req.appUser!.role,
+      action: 'RESET_USER_PASSWORD',
+      resource: `${target.email} (${loginId})`,
+      details: `Issued new temporary password. Email delivery: ${mailResult.status}.`,
+    });
+
+    res.json({
+      issuedCredentials: {
+        email: target.email,
+        fullName: target.displayName,
+        role: target.role,
+        loginId,
+        tempPassword,
+        signInUrl: appUrl,
+      },
+      emailDelivery: mailResult,
+    });
+  } catch (error) {
+    res.status(500).json({
+      error: error instanceof Error ? error.message : 'Unable to reset password.',
     });
   }
 });

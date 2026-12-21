@@ -10,15 +10,49 @@ import {
   timestamp,
 } from 'drizzle-orm/pg-core';
 
-export const users = pgTable('users', {
-  id: serial('id').primaryKey(),
-  uid: text('uid').notNull().unique(),
-  email: text('email').notNull(),
-  displayName: text('display_name').notNull().default('Analyst'),
-  role: text('role').notNull().default('analyst'), // 'admin' | 'analyst' | 'viewer'
-  lastSeenAt: timestamp('last_seen_at').defaultNow(),
-  createdAt: timestamp('created_at').defaultNow().notNull(),
-});
+export const users = pgTable(
+  'users',
+  {
+    id: serial('id').primaryKey(),
+    uid: text('uid').notNull().unique(),
+    email: text('email').notNull(),
+    displayName: text('display_name').notNull().default('Analyst'),
+    role: text('role').notNull().default('analyst'), // 'admin' | 'analyst' | 'viewer'
+    loginId: text('login_id'),
+    passwordHash: text('password_hash'),
+    passwordSalt: text('password_salt'),
+    mustChangePassword: boolean('must_change_password').notNull().default(false),
+    accountStatus: text('account_status').notNull().default('active'), // 'active' | 'disabled'
+    lastSeenAt: timestamp('last_seen_at').defaultNow(),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [index('idx_users_login_id').on(table.loginId)],
+);
+
+export const accessRequests = pgTable(
+  'access_requests',
+  {
+    id: serial('id').primaryKey(),
+    requestUid: text('request_uid').notNull().unique(),
+    fullName: text('full_name').notNull(),
+    email: text('email').notNull(),
+    organization: text('organization').notNull().default(''),
+    requestedRole: text('requested_role').notNull().default('analyst'), // 'analyst' | 'viewer'
+    reason: text('reason').notNull().default(''),
+    status: text('status').notNull().default('pending'), // 'pending' | 'approved' | 'rejected'
+    approvedRole: text('approved_role'),
+    issuedLoginId: text('issued_login_id'),
+    emailDeliveryStatus: text('email_delivery_status').notNull().default('pending'), // 'pending' | 'sent' | 'manual_required' | 'failed'
+    reviewedByEmail: text('reviewed_by_email'),
+    reviewNote: text('review_note').notNull().default(''),
+    reviewedAt: timestamp('reviewed_at'),
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+  },
+  (table) => [
+    index('idx_access_requests_status').on(table.status),
+    index('idx_access_requests_email').on(table.email),
+  ],
+);
 
 export const sigmaRules = pgTable('sigma_rules', {
   id: serial('id').primaryKey(),

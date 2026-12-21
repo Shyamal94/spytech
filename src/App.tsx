@@ -4,6 +4,7 @@ import {
   Activity,
   Bell,
   FileCode2,
+  KeyRound,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -17,9 +18,10 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { auth, authFetch, logOut } from './lib/firebase.ts';
+import { auth, authFetch, getMemorySessionToken, logOut } from './lib/firebase.ts';
 import { useSiemSocket } from './hooks/useSiemSocket.ts';
 import type {
+  AccessRequestItem,
   AppRole,
   AuditLogItem,
   CollectorNode,
@@ -43,6 +45,7 @@ import { ThreatIntelView } from './components/ThreatIntelView.tsx';
 import { CollectorsView } from './components/CollectorsView.tsx';
 import { ObservabilityView } from './components/ObservabilityView.tsx';
 import { TeamRbacView } from './components/TeamRbacView.tsx';
+import { ChangePasswordModal } from './components/ChangePasswordModal.tsx';
 
 type NavId =
   | 'overview'
@@ -83,7 +86,12 @@ export default function App() {
     email: string;
     displayName: string;
     role: AppRole;
+    loginId?: string | null;
+    mustChangePassword?: boolean;
+    authProvider?: 'firebase' | 'credentials';
   } | null>(null);
+  const [credentialAuthed, setCredentialAuthed] = useState(false);
+  const [showChangePassword, setShowChangePassword] = useState(false);
 
   const [activeView, setActiveView] = useState<NavId>('overview');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -124,6 +132,12 @@ export default function App() {
   const [integrations, setIntegrations] = useState<StackIntegrationStatus | null>(null);
   const [teamUsers, setTeamUsers] = useState<SiemUser[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>([]);
+  const [accessRequests, setAccessRequests] = useState<AccessRequestItem[]>([]);
+  const [mailerStatus, setMailerStatus] = useState<{
+    configured: boolean;
+    from: string | null;
+    label: string;
+  } | null>(null);
   const [toastAlert, setToastAlert] = useState<SiemAlert | null>(null);
 
   // Sync dual Light/Dark theme class on <html>
@@ -146,21 +160,30 @@ export default function App() {
     const unsub = onAuthStateChanged(auth, (user) => {
       setFbUser(user);
       setAuthReady(true);
-      if (!user) {
+      if (!user && !getMemorySessionToken()) {
         setAppUser(null);
+        setCredentialAuthed(false);
       }
     });
     return () => unsub();
   }, []);
 
   const loadAllData = useCallback(async () => {
-    if (!auth.currentUser) return;
+    if (!auth.currentUser && !getMemorySessionToken()) return;
     setLoading(true);
     setBannerError(null);
     try {
       const meRes = await authFetch('/api/me');
       const meJson = (await meRes.json()) as {
-        user?: { uid: string; email: string; displayName: string; role: AppRole };
+        user?: {
+          uid: string;
+          email: string;
+          displayName: string;
+          role: AppRole;
+          loginId?: string | null;
+          mustChangePassword?: boolean;
+          authProvider?: 'firebase' | 'credentials';
+        };
         error?: string;
       };
       if (!meRes.ok || !meJson.user) {
@@ -214,9 +237,13 @@ export default function App() {
           const teamJson = (await teamRes.json()) as {
             users?: SiemUser[];
             auditLogs?: AuditLogItem[];
+            accessRequests?: AccessRequestItem[];
+            mailerStatus?: { configured: boolean; from: string | null; label: string };
           };
           setTeamUsers(teamJson.users ?? []);
           setAuditLogs(teamJson.auditLogs ?? []);
+          setAccessRequests(teamJson.accessRequests ?? []);
+          setMailerStatus(teamJson.mailerStatus ?? null);
         }
       }
     } catch (error) {
@@ -229,10 +256,10 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (fbUser) {
+    if (fbUser || credentialAuthed) {
       loadAllData();
     }
-  }, [fbUser, loadAllData]);
+  }, [fbUser, credentialAuthed, loadAllData]);
 
   // Real-time WebSocket event handler (idempotent by ID!)
   const handleWsEvent = useCallback((evt: SiemWsMessage) => {
@@ -277,13 +304,23 @@ export default function App() {
       setRules((prev) => prev.map((r) => (r.id === evt.rule.id ? evt.rule : r)));
     } else if (evt.type === 'rule:deleted') {
       setRules((prev) => prev.filter((r) => r.id !== evt.ruleId));
+    } else if (evt.type === 'access_request:created') {
+      setAccessRequests((prev) =>
+        prev.some((r) => r.id === evt.request.id) ? prev : [evt.request, ...prev],
+      );
+    } else if (evt.type === 'access_request:updated') {
+      setAccessRequests((prev) =>
+        prev.map((r) => (r.id === evt.request.id ? evt.request : r)),
+      );
     } else if (evt.type === 'pipeline:stats') {
       setKafkaTopics(evt.kafkaTopics);
     }
   }, []);
 
+  const isAuthenticated = Boolean(fbUser || credentialAuthed);
+
   const { status: wsStatus, presenceUsers } = useSiemSocket({
-    enabled: Boolean(fbUser && appUser),
+    enabled: Boolean(isAuthenticated && appUser),
     onEvent: handleWsEvent,
   });
 
@@ -351,10 +388,26 @@ export default function App() {
   async function refreshTeam() {
     const res = await authFetch('/api/users');
     if (res.ok) {
-      const json = (await res.json()) as { users?: SiemUser[]; auditLogs?: AuditLogItem[] };
+      const json = (await res.json()) as {
+        users?: SiemUser[];
+        auditLogs?: AuditLogItem[];
+        accessRequests?: AccessRequestItem[];
+        mailerStatus?: { configured: boolean; from: string | null; label: string };
+      };
       setTeamUsers(json.users ?? []);
       setAuditLogs(json.auditLogs ?? []);
+      setAccessRequests(json.accessRequests ?? []);
+      setMailerStatus(json.mailerStatus ?? null);
     }
+  }
+
+  async function handleSignOut() {
+    setCredentialAuthed(false);
+    setAppUser(null);
+    setTeamUsers([]);
+    setAccessRequests([]);
+    setAuditLogs([]);
+    await logOut();
   }
 
   if (!authReady) {
@@ -365,12 +418,17 @@ export default function App() {
     );
   }
 
-  if (!fbUser) {
+  if (!isAuthenticated) {
     return (
       <AuthGate
         theme={theme}
         onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
         authError={authError}
+        onCredentialAuthenticated={(user) => {
+          setAuthError(null);
+          setAppUser(user);
+          setCredentialAuthed(true);
+        }}
       />
     );
   }
@@ -378,6 +436,7 @@ export default function App() {
   const visibleNav = NAV_ITEMS.filter((item) => !item.adminOnly || appUser?.role === 'admin');
   const currentNavLabel = NAV_ITEMS.find((n) => n.id === activeView)?.label ?? 'Overview';
   const openAlertCount = alerts.filter((a) => a.status === 'open').length;
+  const pendingRequestCount = accessRequests.filter((r) => r.status === 'pending').length;
 
   function renderSidebarContent() {
     return (
@@ -427,6 +486,11 @@ export default function App() {
                       {openAlertCount}
                     </span>
                   )}
+                  {item.id === 'team' && pendingRequestCount > 0 && (
+                    <span className="font-mono text-[11px] tabular-nums text-amber-600 dark:text-amber-400">
+                      {pendingRequestCount}
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -457,9 +521,19 @@ export default function App() {
               </div>
             </div>
           </div>
+          {appUser?.authProvider === 'credentials' && (
+            <button
+              type="button"
+              onClick={() => setShowChangePassword(true)}
+              className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-900 cursor-pointer"
+            >
+              <KeyRound className="w-3.5 h-3.5" />
+              Change password
+            </button>
+          )}
           <button
             type="button"
-            onClick={() => logOut()}
+            onClick={handleSignOut}
             className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-900 cursor-pointer"
           >
             <LogOut className="w-3.5 h-3.5" />
@@ -694,12 +768,27 @@ export default function App() {
             <TeamRbacView
               users={teamUsers}
               auditLogs={auditLogs}
+              accessRequests={accessRequests}
+              mailerStatus={mailerStatus}
               currentUid={appUser.uid}
               onRefresh={refreshTeam}
             />
           )}
         </main>
       </div>
+
+      {appUser?.authProvider === 'credentials' &&
+        (appUser.mustChangePassword || showChangePassword) && (
+          <ChangePasswordModal
+            loginId={appUser.loginId ?? null}
+            required={Boolean(appUser.mustChangePassword)}
+            onClose={() => setShowChangePassword(false)}
+            onChanged={() => {
+              setShowChangePassword(false);
+              setAppUser((prev) => (prev ? { ...prev, mustChangePassword: false } : prev));
+            }}
+          />
+        )}
     </div>
   );
 }

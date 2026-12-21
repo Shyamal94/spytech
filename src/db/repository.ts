@@ -2,6 +2,7 @@ import { and, count, desc, eq, ilike, or, sql } from 'drizzle-orm';
 import crypto from 'crypto';
 import { db } from './index.ts';
 import {
+  accessRequests,
   alerts,
   auditLogs,
   collectors,
@@ -208,9 +209,134 @@ export async function getOrCreateUser(uid: string, email: string, displayName: s
   }
 }
 
+const safeUserColumns = {
+  id: users.id,
+  uid: users.uid,
+  email: users.email,
+  displayName: users.displayName,
+  role: users.role,
+  loginId: users.loginId,
+  mustChangePassword: users.mustChangePassword,
+  accountStatus: users.accountStatus,
+  lastSeenAt: users.lastSeenAt,
+  createdAt: users.createdAt,
+};
+
+export async function getUserByUid(uid: string) {
+  try {
+    const rows = await db
+      .select(safeUserColumns)
+      .from(users)
+      .where(eq(users.uid, uid))
+      .limit(1);
+    return rows[0] ?? null;
+  } catch (error) {
+    throw wrapDbError('loading user account', error);
+  }
+}
+
+export async function getUserForCredentialLogin(loginIdOrEmail: string) {
+  try {
+    const normalized = loginIdOrEmail.trim();
+    const rows = await db
+      .select()
+      .from(users)
+      .where(
+        or(
+          sql`lower(${users.loginId}) = lower(${normalized})`,
+          sql`lower(${users.email}) = lower(${normalized})`,
+        ),
+      )
+      .limit(1);
+    return rows[0] ?? null;
+  } catch (error) {
+    throw wrapDbError('verifying login credentials', error);
+  }
+}
+
+export async function touchUserLastSeen(uid: string) {
+  try {
+    await db.update(users).set({ lastSeenAt: new Date() }).where(eq(users.uid, uid));
+  } catch (error) {
+    console.error('Failed to update lastSeenAt:', error);
+  }
+}
+
+export async function createOrUpdateApprovedCredentialUser(input: {
+  email: string;
+  displayName: string;
+  role: AppRole;
+  loginId: string;
+  passwordHash: string;
+  passwordSalt: string;
+}) {
+  try {
+    const normalizedEmail = input.email.trim().toLowerCase();
+    const existing = await db
+      .select()
+      .from(users)
+      .where(sql`lower(${users.email}) = ${normalizedEmail}`)
+      .limit(1);
+
+    if (existing.length > 0) {
+      const [updated] = await db
+        .update(users)
+        .set({
+          displayName: input.displayName || existing[0].displayName,
+          role: existing[0].role === 'admin' ? 'admin' : input.role,
+          loginId: input.loginId,
+          passwordHash: input.passwordHash,
+          passwordSalt: input.passwordSalt,
+          mustChangePassword: true,
+          accountStatus: 'active',
+        })
+        .where(eq(users.id, existing[0].id))
+        .returning(safeUserColumns);
+      return updated;
+    }
+
+    const uid = `sp94-user-${crypto.randomUUID()}`;
+    const [created] = await db
+      .insert(users)
+      .values({
+        uid,
+        email: normalizedEmail,
+        displayName: input.displayName,
+        role: input.role,
+        loginId: input.loginId,
+        passwordHash: input.passwordHash,
+        passwordSalt: input.passwordSalt,
+        mustChangePassword: true,
+        accountStatus: 'active',
+      })
+      .returning(safeUserColumns);
+    return created;
+  } catch (error) {
+    throw wrapDbError('provisioning approved user account', error);
+  }
+}
+
+export async function updateUserPassword(
+  uid: string,
+  passwordHash: string,
+  passwordSalt: string,
+  mustChangePassword: boolean,
+) {
+  try {
+    const [updated] = await db
+      .update(users)
+      .set({ passwordHash, passwordSalt, mustChangePassword })
+      .where(eq(users.uid, uid))
+      .returning(safeUserColumns);
+    return updated ?? null;
+  } catch (error) {
+    throw wrapDbError('updating user password', error);
+  }
+}
+
 export async function listUsers() {
   try {
-    return await db.select().from(users).orderBy(desc(users.createdAt));
+    return await db.select(safeUserColumns).from(users).orderBy(desc(users.createdAt));
   } catch (error) {
     throw wrapDbError('listing users', error);
   }
@@ -222,10 +348,130 @@ export async function updateUserRole(targetUid: string, role: AppRole) {
       .update(users)
       .set({ role })
       .where(eq(users.uid, targetUid))
-      .returning();
+      .returning(safeUserColumns);
     return updated ?? null;
   } catch (error) {
     throw wrapDbError('updating user role', error);
+  }
+}
+
+export async function updateUserAccountStatus(targetUid: string, accountStatus: 'active' | 'disabled') {
+  try {
+    const [updated] = await db
+      .update(users)
+      .set({ accountStatus })
+      .where(eq(users.uid, targetUid))
+      .returning(safeUserColumns);
+    return updated ?? null;
+  } catch (error) {
+    throw wrapDbError('updating account status', error);
+  }
+}
+
+export async function createAccessRequest(input: {
+  requestUid: string;
+  fullName: string;
+  email: string;
+  organization: string;
+  requestedRole: 'analyst' | 'viewer';
+  reason: string;
+}) {
+  try {
+    const normalizedEmail = input.email.trim().toLowerCase();
+    const pendingExisting = await db
+      .select()
+      .from(accessRequests)
+      .where(
+        and(
+          sql`lower(${accessRequests.email}) = ${normalizedEmail}`,
+          eq(accessRequests.status, 'pending'),
+        ),
+      )
+      .limit(1);
+    if (pendingExisting.length > 0) {
+      return { duplicate: true as const, request: pendingExisting[0] };
+    }
+
+    const [created] = await db
+      .insert(accessRequests)
+      .values({
+        requestUid: input.requestUid,
+        fullName: input.fullName.trim(),
+        email: normalizedEmail,
+        organization: input.organization.trim(),
+        requestedRole: input.requestedRole,
+        reason: input.reason.trim(),
+        status: 'pending',
+        emailDeliveryStatus: 'pending',
+      })
+      .returning();
+    return { duplicate: false as const, request: created };
+  } catch (error) {
+    throw wrapDbError('creating access request', error);
+  }
+}
+
+export async function listAccessRequests() {
+  try {
+    return await db.select().from(accessRequests).orderBy(desc(accessRequests.createdAt));
+  } catch (error) {
+    throw wrapDbError('listing access requests', error);
+  }
+}
+
+export async function getAccessRequestById(id: number) {
+  try {
+    const rows = await db
+      .select()
+      .from(accessRequests)
+      .where(eq(accessRequests.id, id))
+      .limit(1);
+    return rows[0] ?? null;
+  } catch (error) {
+    throw wrapDbError('loading access request', error);
+  }
+}
+
+export async function updateAccessRequestDecision(
+  id: number,
+  updates: {
+    status: 'approved' | 'rejected';
+    approvedRole?: AppRole | null;
+    issuedLoginId?: string | null;
+    emailDeliveryStatus: 'sent' | 'manual_required' | 'failed';
+    reviewedByEmail: string;
+    reviewNote: string;
+  },
+) {
+  try {
+    const [updated] = await db
+      .update(accessRequests)
+      .set({
+        status: updates.status,
+        approvedRole: updates.approvedRole ?? null,
+        issuedLoginId: updates.issuedLoginId ?? null,
+        emailDeliveryStatus: updates.emailDeliveryStatus,
+        reviewedByEmail: updates.reviewedByEmail,
+        reviewNote: updates.reviewNote,
+        reviewedAt: new Date(),
+      })
+      .where(eq(accessRequests.id, id))
+      .returning();
+    return updated ?? null;
+  } catch (error) {
+    throw wrapDbError('updating access request decision', error);
+  }
+}
+
+export async function countPendingAccessRequests(): Promise<number> {
+  try {
+    const [{ value }] = await db
+      .select({ value: count() })
+      .from(accessRequests)
+      .where(eq(accessRequests.status, 'pending'));
+    return Number(value ?? 0);
+  } catch {
+    return 0;
   }
 }
 

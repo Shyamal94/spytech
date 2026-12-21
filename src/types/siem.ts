@@ -9,7 +9,28 @@ export interface SiemUser {
   email: string;
   displayName: string;
   role: AppRole;
+  loginId: string | null;
+  mustChangePassword?: boolean;
+  accountStatus: 'active' | 'disabled';
   lastSeenAt: string | null;
+  createdAt: string;
+}
+
+export interface AccessRequestItem {
+  id: number;
+  requestUid: string;
+  fullName: string;
+  email: string;
+  organization: string;
+  requestedRole: 'analyst' | 'viewer';
+  reason: string;
+  status: 'pending' | 'approved' | 'rejected';
+  approvedRole: AppRole | null;
+  issuedLoginId: string | null;
+  emailDeliveryStatus: 'pending' | 'sent' | 'manual_required' | 'failed';
+  reviewedByEmail: string | null;
+  reviewNote: string;
+  reviewedAt: string | null;
   createdAt: string;
 }
 
@@ -184,5 +205,7 @@ export type SiemWsMessage =
   | { type: 'rule:updated'; rule: SigmaRule }
   | { type: 'rule:deleted'; ruleId: number }
   | { type: 'collector:updated'; collector: CollectorNode }
+  | { type: 'access_request:created'; request: AccessRequestItem }
+  | { type: 'access_request:updated'; request: AccessRequestItem }
   | { type: 'pipeline:stats'; kafkaTopics: KafkaTopicStats[]; wsClients: number }
   | { type: 'error'; message: string };

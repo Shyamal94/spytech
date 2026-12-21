@@ -71,10 +71,30 @@ export function attachWebSocketServer(httpServer: Server) {
             return;
           }
 
-          const decoded = await adminAuth.verifyIdToken(msg.token.trim());
-          const email = decoded.email ?? '';
-          const displayName = decoded.name ?? (email ? email.split('@')[0] : 'Analyst');
-          const dbUser = await getOrCreateUser(decoded.uid, email, displayName);
+          let dbUser: { uid: string; email: string; displayName: string; role: string; accountStatus?: string } | null = null;
+          const { verifySessionJwt } = await import('./credentials.ts');
+          const { getUserByUid } = await import('../../src/db/repository.ts');
+
+          const customClaims = verifySessionJwt(msg.token.trim());
+          if (customClaims) {
+            dbUser = await getUserByUid(customClaims.sub);
+            if (!dbUser || dbUser.accountStatus === 'disabled') {
+              socket.send(JSON.stringify({ type: 'error', message: 'Account disabled or inactive.' }));
+              socket.close(4401, 'Unauthorized');
+              return;
+            }
+          } else {
+            const decoded = await adminAuth.verifyIdToken(msg.token.trim());
+            const email = decoded.email ?? '';
+            const displayName = decoded.name ?? (email ? email.split('@')[0] : 'Analyst');
+            dbUser = await getOrCreateUser(decoded.uid, email, displayName);
+            if (dbUser.accountStatus === 'disabled') {
+              socket.send(JSON.stringify({ type: 'error', message: 'Account disabled.' }));
+              socket.close(4401, 'Unauthorized');
+              return;
+            }
+          }
+
           authenticated = true;
           clearTimeout(authTimer);
 
