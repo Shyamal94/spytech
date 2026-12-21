@@ -1,0 +1,107 @@
+version: "3.9"
+
+services:
+  spytech94-siem:
+    build: .
+    container_name: spytech94-siem
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: production
+      PORT: 3000
+      SQL_HOST: postgres
+      SQL_USER: ${SQL_USER:-spytech94}
+      SQL_PASSWORD: ${SQL_PASSWORD:-change_me}
+      SQL_DB_NAME: ${SQL_DB_NAME:-spytech94_siem}
+      OPENSEARCH_URL: http://opensearch:9200
+      KAFKA_BROKERS: kafka:9092
+      ABUSEIPDB_API_KEY: ${ABUSEIPDB_API_KEY:-}
+      MISP_URL: ${MISP_URL:-}
+      MISP_API_KEY: ${MISP_API_KEY:-}
+    depends_on:
+      - postgres
+      - opensearch
+      - kafka
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: spytech94-postgres
+    environment:
+      POSTGRES_USER: ${SQL_USER:-spytech94}
+      POSTGRES_PASSWORD: ${SQL_PASSWORD:-change_me}
+      POSTGRES_DB: ${SQL_DB_NAME:-spytech94_siem}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+
+  opensearch:
+    image: opensearchproject/opensearch:2.18.0
+    container_name: spytech94-opensearch
+    environment:
+      - discovery.type=single-node
+      - DISABLE_SECURITY_PLUGIN=true
+      - OPENSEARCH_JAVA_OPTS=-Xms512m -Xmx512m
+    volumes:
+      - opensearch_data:/usr/share/opensearch/data
+    ports:
+      - "9200:9200"
+
+  kafka:
+    image: apache/kafka:3.9.0
+    container_name: spytech94-kafka
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+
+  suricata:
+    image: jasonish/suricata:7.0
+    container_name: spytech94-suricata
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+      - SYS_NICE
+    volumes:
+      - suricata_logs:/var/log/suricata
+    command: -i eth0
+
+  filebeat:
+    image: docker.elastic.co/beats/filebeat:8.16.0
+    container_name: spytech94-filebeat
+    volumes:
+      - suricata_logs:/var/log/suricata:ro
+    depends_on:
+      - kafka
+
+  prometheus:
+    image: prom/prometheus:v3.0.1
+    container_name: spytech94-prometheus
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+
+  grafana:
+    image: grafana/grafana:11.4.0
+    container_name: spytech94-grafana
+    ports:
+      - "3001:3000"
+    depends_on:
+      - prometheus
+    volumes:
+      - grafana_data:/var/lib/grafana
+
+volumes:
+  postgres_data:
+  opensearch_data:
+  suricata_logs:
+  grafana_data:

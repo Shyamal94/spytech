@@ -1,0 +1,12 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: "spytech94-siem"
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["spytech94-siem:3000"]
+        labels:
+          company: "spytech94"
+          environment: "production"

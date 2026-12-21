@@ -1,0 +1,40 @@
+{
+  "title": "spytech94 SIEM — Live Operations",
+  "uid": "spytech94-siem-ops",
+  "schemaVersion": 39,
+  "refresh": "10s",
+  "panels": [
+    {
+      "id": 1,
+      "title": "Logs Ingested by Source",
+      "type": "timeseries",
+      "targets": [
+        { "expr": "rate(spytech94_logs_ingested_total[1m])", "legendFormat": "{{source}}" }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Alerts Triggered by Severity",
+      "type": "barchart",
+      "targets": [
+        { "expr": "spytech94_alerts_triggered_total", "legendFormat": "{{severity}}" }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Active WebSocket Analysts",
+      "type": "stat",
+      "targets": [
+        { "expr": "spytech94_ws_connections_active" }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Mean Ingestion Processing (ms)",
+      "type": "gauge",
+      "targets": [
+        { "expr": "spytech94_ingest_duration_ms_sum / spytech94_ingest_duration_ms_count" }
+      ]
+    }
+  ]
+}

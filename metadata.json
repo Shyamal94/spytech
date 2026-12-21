@@ -1,0 +1,6 @@
+{
+  "name": "spytech94 SIEM",
+  "description": "Real-time Security Information and Event Management platform by spytech94 with live WebSocket alert streaming, Sigma detection rules, threat intelligence enrichment, RBAC, and observability.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
